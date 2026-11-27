@@ -140,13 +140,32 @@ void DeadCodeModel::transfer(const CFGElement &E, NoopLattice &State,
       Args = llvm::ArrayRef(CCall->getArgs(), CCall->getNumArgs());
   } else {
     const auto *Call = dyn_cast<CallExpr>(StmtElt->getStmt());
-    if (Call)
+    if (Call) {
       Args = llvm::ArrayRef(Call->getArgs(), Call->getNumArgs());
+      auto Callee = Call->getDirectCallee();
+      if (Callee) {
+        for (unsigned int i = 0, E = std::min(Call->getNumArgs(),
+                                              Callee->getNumParams());
+             i < E; i++) {
+          const clang::ParmVarDecl *Param = Callee->getParamDecl(i);
+          const clang::Expr *Arg = Call->getArg(i);
+          bool IsNonConstRef = !Param->getType().getNonReferenceType().isConstQualified();
+          if (IsNonConstRef && Param->getType()->isReferenceType()) {
+            if (const auto *Loc = Env.getStorageLocation(*Arg)) {
+              Env.setValue(*Loc, Env.makeAtomicBoolValue());
+            }
+          }
+        }
+        return;
+      }  
+    }
   }
   
   for (const Expr *Arg : Args) {
     if (!Arg)
       continue;
+
+    
 
     const Expr *ThisCall = Arg->IgnoreParenImpCasts();
     if (!ThisCall)
