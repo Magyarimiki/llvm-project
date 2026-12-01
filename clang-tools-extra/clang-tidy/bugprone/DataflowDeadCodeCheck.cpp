@@ -20,6 +20,7 @@
 
 #include "clang/Analysis/FlowSensitive/MatchSwitch.h"
 #include "clang/Analysis/CFG.h"
+using namespace clang::dataflow;
 
 namespace clang::tidy::bugprone {
 
@@ -31,6 +32,65 @@ using Diagnostic = DeadCodeDiagnoser::DiagnosticEntry;
 using ResultType = Diagnoser::ResultType;
 
 static constexpr llvm::StringLiteral FuncID("fun");
+
+//template <typename AnalysisT, typename Diagnostic>
+llvm::Expected<llvm::SmallVector<Diagnostic>>
+diagnoseFunction(const FunctionDecl &FuncDecl, ASTContext &ASTCtx,
+                 DiagnosisCallbacks<DeadCodeModel, Diagnostic> Diagnoser,
+                 DataflowAnalysisContext::Options CtxOptions) {
+  std::int64_t MaxSATIterations = kDefaultMaxSATIterations;
+  std::int32_t MaxBlockVisits = kDefaultMaxBlockVisits;
+
+  llvm::Expected<AdornedCFG> Context = AdornedCFG::build(FuncDecl);
+  if (!Context)
+    return Context.takeError();
+
+  auto Solver = std::make_unique<WatchedLiteralsSolver>(MaxSATIterations);
+  DataflowAnalysisContext AnalysisContext(*Solver, CtxOptions);
+  Environment Env(AnalysisContext, FuncDecl);
+  DeadCodeModel Analysis = createAnalysis<DeadCodeModel>(ASTCtx, Env);
+  llvm::SmallVector<Diagnostic> Diagnostics;
+  CFGEltCallbacksTypeErased PostAnalysisCallbacks;
+  if (Diagnoser.Before) {
+    PostAnalysisCallbacks.Before =
+        [&ASTCtx, &Diagnoser,
+         &Diagnostics](const CFGElement &Elt,
+                       const TypeErasedDataflowAnalysisState &State) mutable {
+          auto EltDiagnostics = Diagnoser.Before(
+              Elt, ASTCtx,
+              TransferStateForDiagnostics<typename DeadCodeModel::Lattice>(
+                  llvm::any_cast<const typename DeadCodeModel::Lattice &>(
+                      State.Lattice.Value),
+                  State.Env));
+          llvm::move(EltDiagnostics, std::back_inserter(Diagnostics));
+        };
+  }
+  if (Diagnoser.After) {
+    PostAnalysisCallbacks.After =
+        [&ASTCtx, &Diagnoser,
+         &Diagnostics](const CFGElement &Elt,
+                       const TypeErasedDataflowAnalysisState &State) mutable {
+          auto EltDiagnostics = Diagnoser.After(
+              Elt, ASTCtx,
+              TransferStateForDiagnostics<typename DeadCodeModel::Lattice>(
+                  llvm::any_cast<const typename DeadCodeModel::Lattice &>(
+                      State.Lattice.Value),
+                  State.Env));
+          llvm::move(EltDiagnostics, std::back_inserter(Diagnostics));
+        };
+  }
+  if (llvm::Error Err =
+          runTypeErasedDataflowAnalysis(*Context, Analysis, Env,
+                                        PostAnalysisCallbacks, MaxBlockVisits)
+              .takeError())
+    return std::move(Err);
+
+  if (Solver->reachedLimit())
+    return llvm::createStringError(llvm::errc::interrupted,
+                                   "SAT solver timed out");
+
+  return Diagnostics;
+}
 
 static std::optional<ResultType> analyzeFunction(const FunctionDecl &FuncDecl) {
   ASTContext &ASTCtx = FuncDecl.getASTContext();
@@ -47,14 +107,19 @@ static std::optional<ResultType> analyzeFunction(const FunctionDecl &FuncDecl) {
     DiagnoserInstance
   };
 
+  DataflowAnalysisContext::Options CtxOptions;
+  CtxOptions.ContextSensitiveOpts = ContextSensitiveOptions{2};
+
   if (llvm::Error E =
-          dataflow::diagnoseFunction<DeadCodeModel, Diagnostic>(
-              FuncDecl, ASTCtx, Callbacks)
+          diagnoseFunction(
+              FuncDecl, ASTCtx, Callbacks, CtxOptions)
               .moveInto(Diagnostics)) {
     llvm::dbgs() << "Dataflow analysis failed: " << llvm::toString(std::move(E))
                  << ".\n";
     return std::nullopt;
   }
+
+
 
   return Diagnostics;
 }
@@ -85,14 +150,6 @@ void DataflowDeadCodeCheck::check(const MatchFinder::MatchResult &Result) {
     || Result.SourceManager->isInSystemHeader(FuncDecl->getLocation())
     || FuncDecl->isTemplated() || FuncDecl->isTemplateInstantiation())
     return;
-  /*if (FD) {
-    llvm::outs() << "CHECK: " << FD->getQualifiedNameAsString() << " at "
-                 << Result.SourceManager->getSpellingLineNumber(
-                        FD->getLocation())
-                 << "\n";
-  }
-  FunctionCount++;
-  llvm::outs() << "Function analysis: " << FunctionCount << "\n";*/
 
   if (const auto Diagnostics = analyzeFunction(*FuncDecl)) {
     for (const auto &[Loc, Type] : *Diagnostics) {

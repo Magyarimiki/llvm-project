@@ -23,8 +23,9 @@ namespace clang::dataflow {
 
 class DeadCodeModel : public DataflowAnalysis<DeadCodeModel, NoopLattice> {
 public:
-  explicit DeadCodeModel(ASTContext &Context)
-      : DataflowAnalysis<DeadCodeModel, NoopLattice>(Context) {}
+  explicit DeadCodeModel(ASTContext &Context,
+                         DataflowAnalysisOptions Options = {})
+      : DataflowAnalysis<DeadCodeModel, NoopLattice>(Context, Options) {}
 
   static NoopLattice initialElement() { return {}; }
 

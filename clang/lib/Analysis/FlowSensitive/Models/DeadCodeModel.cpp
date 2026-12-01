@@ -18,7 +18,6 @@
 #include "clang/Analysis/FlowSensitive/Formula.h"
 #include "clang/Analysis/FlowSensitive/NoopLattice.h"
 #include "clang/Analysis/FlowSensitive/Value.h"
-#include <clang/Analysis/Analyses/ExprMutationAnalyzer.h>
 
 namespace clang::dataflow {
 namespace {
@@ -30,6 +29,8 @@ const Formula *buildFormula(const Expr *E, const Environment &Env) {
     return nullptr;
 
   E = E->IgnoreParenImpCasts();
+  if (!E->getType()->isBooleanType())
+    return nullptr;
 
   Value *V = Env.getValue(*E);
   if (!V) {
@@ -118,54 +119,87 @@ const IfStmt *getEnclosingIf(const Stmt *S, ASTContext &Ctx) {
   return nullptr;
 }
 
-} // namespace
-
-DeadCodeDiagnoser::DeadCodeDiagnoser() = default;
-
-// Invalidate all booleans modified inside a lambda (using capture by ref).
-// Invalidation is done after the lambda invocation.
-// 
-// TODO: add support for modifications via captured pointers.
-void DeadCodeModel::transfer(const CFGElement &E, NoopLattice &State,
-                             Environment &Env) {
-  auto StmtElt = E.getAs<CFGStmt>();
-  if (!StmtElt)
-    return;
-
-  llvm::ArrayRef<const clang::Expr *> Args;
-  const auto *CCall = dyn_cast<CXXConstructExpr>(StmtElt->getStmt());
-  if (CCall) {
-    auto Ctor = CCall->getConstructor();
-    if (!Ctor || !Ctor->getParent()->isLambda())
-      Args = llvm::ArrayRef(CCall->getArgs(), CCall->getNumArgs());
-  } else {
-    const auto *Call = dyn_cast<CallExpr>(StmtElt->getStmt());
-    if (Call) {
-      Args = llvm::ArrayRef(Call->getArgs(), Call->getNumArgs());
-      auto Callee = Call->getDirectCallee();
-      if (Callee) {
-        for (unsigned int i = 0, E = std::min(Call->getNumArgs(),
-                                              Callee->getNumParams());
-             i < E; i++) {
-          const clang::ParmVarDecl *Param = Callee->getParamDecl(i);
-          const clang::Expr *Arg = Call->getArg(i);
-          bool IsNonConstRef = !Param->getType().getNonReferenceType().isConstQualified();
-          if (IsNonConstRef && Param->getType()->isReferenceType()) {
-            if (const auto *Loc = Env.getStorageLocation(*Arg)) {
-              Env.setValue(*Loc, Env.makeAtomicBoolValue());
-            }
-          }
+// Invalidate state of variables passed as non-const reference arguments.
+bool checkFunctionParamByRef(Environment &Env,
+                             const CallExpr *Call) {
+  auto Callee = Call->getDirectCallee();
+  if (Callee) {
+    for (unsigned int i = 0, E = std::min(Call->getNumArgs(),
+                                          Callee->getNumParams());
+          i < E; i++) {
+      const ParmVarDecl *Param = Callee->getParamDecl(i);
+      const Expr *Arg = Call->getArg(i);
+      bool IsNonConstRef =
+          !Param->getType().getNonReferenceType().isConstQualified();
+      QualType NonRefType = Param->getType().getNonReferenceType();
+      if (IsNonConstRef && Param->getType()->isReferenceType() &&
+        NonRefType->isBooleanType()) {
+        if (const auto *Loc = Env.getStorageLocation(*Arg)) {
+          Env.setValue(*Loc, Env.makeAtomicBoolValue());
         }
-        return;
-      }  
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+// Invalidate state of variables captured by reference in a lambda
+void checkCapturedVariables(LambdaExpr::capture_range Captures, Environment &Env) {
+  for (const clang::LambdaCapture &Capture : Captures) {
+    if (Capture.getCaptureKind() == clang::LCK_ByRef) {
+      const auto *Var = dyn_cast<VarDecl>(Capture.getCapturedVar());
+      if (!Var || !Var->getType()->isBooleanType())
+        continue;
+
+      // TODO: use ExprMutationAnalyzer to check for modifications
+      if (const auto *Loc = Env.getStorageLocation(*Var)) {
+        Env.setValue(*Loc, Env.makeAtomicBoolValue());
+      }
     }
   }
+}
+
+bool checkLambdaCallCaptureByRef(Environment &Env,
+                                 const CXXOperatorCallExpr *Call) {
+  if (!Call || Call->getOperator() != clang::OO_Call) {
+    return false;
+  }
+
+  const Expr *Callee = Call->getArg(0)->IgnoreParenCasts();
+  const auto *Lambda = [&]() -> const LambdaExpr * {
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(Callee)) {
+      if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl())) {
+        if (const Expr *Init = VD->getInit())
+          return dyn_cast<LambdaExpr>(Init->IgnoreUnlessSpelledInSource());
+      }
+    }
+    return dyn_cast<LambdaExpr>(Callee->IgnoreUnlessSpelledInSource());
+  }();
+
+  if (!Lambda)
+    return false;
+
+  checkCapturedVariables(Lambda->captures(), Env);
+  return true;
+}
+
+// Invalidate state of variables captured by reference in a lambda function
+// that is used as a function parameter
+bool checkLambdaAsParam(Environment &Env, const Stmt *S) {
+  const auto *CCall = dyn_cast<CXXConstructExpr>(S);
+  if (!CCall)
+    return false;
+
+  auto Ctor = CCall->getConstructor();
+  if (!Ctor || Ctor->getParent()->isLambda())
+    return false;
   
-  for (const Expr *Arg : Args) {
+  for (const Expr *Arg :
+                   llvm::ArrayRef(CCall->getArgs(), CCall->getNumArgs())) {
     if (!Arg)
       continue;
-
-    
 
     const Expr *ThisCall = Arg->IgnoreParenImpCasts();
     if (!ThisCall)
@@ -177,29 +211,40 @@ void DeadCodeModel::transfer(const CFGElement &E, NoopLattice &State,
     }
     const auto *Record = Type->getAsCXXRecordDecl();
     if (!Record || !Record->isLambda())
-      return;
+      continue;
 
     const clang::CXXMethodDecl *Method = Record->getLambdaCallOperator();
     if (!Method || !Method->getBody())
       continue;
 
-    const Stmt *Body = Method->getBody();
-    ExprMutationAnalyzer Analyzer(*Body, getASTContext());
-
-    for (const clang::LambdaCapture &Capture : Record->captures()) {
-      if (Capture.getCaptureKind() == clang::LCK_ByRef) {
-        const auto *Var = dyn_cast<VarDecl>(Capture.getCapturedVar());
-        if (!Var || !Var->getType()->isBooleanType())
-          continue;
-
-        if (Analyzer.isMutated(Var)) {
-          if (const auto *Loc = Env.getStorageLocation(*Var)) {
-            Env.setValue(*Loc, Env.makeAtomicBoolValue());
-          }
-        }
-      }
-    }
+    auto Captures = Record->captures();
+    checkCapturedVariables(Captures, Env);
   }
+
+  return true;
+}
+} // namespace
+
+DeadCodeDiagnoser::DeadCodeDiagnoser() = default;
+
+// TODO: add support for modifications via captured pointers.
+void DeadCodeModel::transfer(const CFGElement &E, NoopLattice &State,
+                             Environment &Env) {
+  /*auto StmtElt = E.getAs<CFGStmt>();
+  if (!StmtElt)
+    return;
+  
+  const auto *Call = dyn_cast<CallExpr>(StmtElt->getStmt());
+  if (Call) {
+    if (const auto *CCall = dyn_cast<CXXOperatorCallExpr>(Call)) {
+      if (checkLambdaCallCaptureByRef(Env, CCall))
+        return;
+    
+    }
+    checkFunctionParamByRef(Env, Call);
+  }
+  checkLambdaAsParam(Env, StmtElt->getStmt());*/
+  
 }
 
 DeadCodeDiagnoser::ResultType DeadCodeDiagnoser::operator()(
